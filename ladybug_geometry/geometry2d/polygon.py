@@ -2783,6 +2783,963 @@ class Polygon2D(Base2DIn2D):
         return common_axes, axis_values
 
     @staticmethod
+    def centerline_segments(
+        polygons, max_gap=0.55, max_overhang_extension=None, merge_colinear=True,
+        include_same_polygon=True, tolerance=0.01, angle_tolerance=math.radians(1.0)
+    ):
+        """Get LineSegment2Ds down the center of gaps between parallel polygon edges.
+
+        This method identifies gaps between parallel facing edges of input polygons,
+        merges colinear segments, extends them to meet at corners and T-junctions,
+        snaps almost-colinear wall chains to their dominant axis, and bridges notches.
+
+        Args:
+            polygons: A list or tuple of Polygon2D objects for which centerlines
+                will be generated.
+            max_gap: The maximum gap distance between parallel facing edges for
+                which a centerline will be generated. (Default: 0.55).
+            max_overhang_extension: Optional maximum distance to extend free
+                endpoints to match a protruding parallel wall. If None, no
+                limit is applied. (Default: None).
+            merge_colinear: Boolean to note whether strictly colinear centerline
+                segments should be merged across small gaps. (Default: True).
+            include_same_polygon: Boolean to note whether gaps between facing
+                edges of the same polygon should be included. Isolated dead-end
+                notches are still filtered out. (Default: True).
+            tolerance: The minimum distance between points at which they are
+                considered equivalent. (Default: 0.01).
+            angle_tolerance: The max angle difference in radians at which two
+                segments are considered parallel. (Default: 1 degree in radians).
+
+        Returns:
+            A list of LineSegment2D objects representing the generated centerlines.
+        """
+        if not polygons:
+            return []
+
+        all_segs = [seg for poly in polygons for seg in poly.segments]
+
+        # generate initial centerline segments between parallel facing edges
+        raw_entries = []
+        n = len(polygons)
+        for i in range(n):
+            poly_a = polygons[i]
+            segs_a = poly_a.segments
+
+            if include_same_polygon:
+                for a in range(len(segs_a)):
+                    for b in range(a + 1, len(segs_a)):
+                        line = Polygon2D._cl_gap_centerline(
+                            segs_a[a], segs_a[b], max_gap, tolerance,
+                            angle_tolerance, polygons=polygons)
+                        if line is not None:
+                            raw_entries.append((line, {i}))
+
+            for j in range(i + 1, n):
+                poly_b = polygons[j]
+                if not Polygon2D.overlapping_bounding_rect(poly_a, poly_b, max_gap):
+                    continue
+
+                for seg_a in segs_a:
+                    for seg_b in poly_b.segments:
+                        line = Polygon2D._cl_gap_centerline(
+                            seg_a, seg_b, max_gap, tolerance,
+                            angle_tolerance, polygons=polygons)
+                        if line is not None:
+                            raw_entries.append((line, {i, j}))
+
+        if not raw_entries:
+            return []
+
+        # merge strictly colinear segments across T-junctions and notches
+        if merge_colinear:
+            raw_entries = Polygon2D._cl_merge_colinear(
+                raw_entries, merge_gap=max_gap * 4.0, tolerance=tolerance,
+                angle_tolerance=angle_tolerance, polygons=polygons,
+                max_wall_dist=max_gap)
+
+        # extend endpoints to meet intersecting centerlines at corners and T-junctions
+        for _ in range(3):
+            raw_entries = Polygon2D._cl_extend_segments(
+                raw_entries, max_direct_ext=max_gap * 4.5,
+                max_corner_ext=max_gap * 4.5, target_pad=max_gap * 1.5,
+                polygons=polygons, max_incursion=max_gap * 0.5,
+                tolerance=tolerance)
+
+        # close small stepped T-junctions
+        for _ in range(2):
+            raw_entries = Polygon2D._cl_connect_stepped_t_junctions(
+                raw_entries, max_step_ext=max_gap, polygons=polygons,
+                tolerance=tolerance)
+
+        # extend free endpoints to match protruding parallel walls
+        raw_entries = Polygon2D._cl_extend_middle_to_longer_wall(
+            raw_entries, all_segs=all_segs, polygons=polygons,
+            max_gap=max_gap, max_overhang_extension=max_overhang_extension,
+            tolerance=tolerance, angle_tolerance=angle_tolerance)
+
+        # cluster almost-colinear chains, snap to dominant axis, and bridge gaps
+        raw_entries = Polygon2D._cl_snap_almost_colinear_and_bridge(
+            raw_entries, max_offset=max_gap * 0.65, max_bridge_gap=max_gap * 12.0,
+            polygons=polygons, max_wall_dist=max_gap,
+            tolerance=tolerance, angle_tolerance=angle_tolerance)
+
+        # remove isolated dead-end same-polygon notches
+        filtered = []
+        for idx, (seg, p_ids) in enumerate(raw_entries):
+            if len(p_ids) == 1 and not any(Polygon2D._cl_endpoint_connections(
+                    seg, idx, raw_entries, tolerance * 2.0)):
+                continue
+            filtered.append((seg, p_ids))
+        raw_entries = filtered
+
+        # trim short unconnected stubs that overshoot past a T-junction
+        raw_entries = Polygon2D._cl_trim_dangling_overshoots(
+            raw_entries, max_stub=max_gap, tolerance=tolerance)
+
+        # remove short dangling jog stubs left behind at bridged notch corners
+        cleaned = []
+        for idx, (seg, p_ids) in enumerate(raw_entries):
+            if seg.length <= max_gap and not all(Polygon2D._cl_endpoint_connections(
+                    seg, idx, raw_entries, tolerance * 2.0)):
+                continue
+            cleaned.append((seg, p_ids))
+
+        return [seg for seg, _ in cleaned]
+
+    @staticmethod
+    def _cl_is_seg_clear_of_polys(
+        seg, polygons, max_allowed_incursion=0.0, step=0.02
+    ):
+        """Check if a segment's length inside polygons is within a limit.
+
+        Args:
+            seg: A LineSegment2D to test.
+            polygons: A list of Polygon2D objects to test against.
+            max_allowed_incursion: Maximum cumulative length of the segment
+                allowed to lie inside polygons. When 0.0, a fast intersection
+                check is used. (Default: 0.0).
+            step: Distance interval along the segment at which to sample
+                points when max_allowed_incursion > 0.0. (Default: 0.02).
+
+        Returns:
+            True if the segment's incursion into polygons does not exceed
+            max_allowed_incursion, else False.
+        """
+        if seg.length <= 1e-6:
+            return True
+        cand_polys = [
+            poly for poly in polygons
+            if Polygon2D.overlapping_bounding_rect(poly, seg, 0)
+        ]
+        if not cand_polys:
+            return True
+
+        # fast path when no incursion is allowed: check interior intersection directly
+        if max_allowed_incursion <= 0.0:
+            eps = min(1e-4, seg.length * 0.01)
+            inner_seg = LineSegment2D.from_end_points(
+                seg.point_at_length(eps), seg.point_at_length(seg.length - eps))
+            for poly in cand_polys:
+                if poly.is_point_inside_bound_rect(inner_seg.midpoint) or \
+                        poly.intersect_line_ray(inner_seg):
+                    return False
+            return True
+
+        sample_pts = seg.subdivide(step)[1:-1]
+        if not sample_pts:
+            sample_pts, ds = [seg.midpoint], seg.length
+        else:
+            ds = seg.length / (len(sample_pts) + 1)
+        incursion = 0.0
+        for pt in sample_pts:
+            if any(poly.is_point_inside_bound_rect(pt) for poly in cand_polys):
+                incursion += ds
+                if incursion > max_allowed_incursion:
+                    return False
+        return True
+
+    @staticmethod
+    def _cl_is_seg_shallow_in_polys(seg, polygons, max_depth, step=0.1):
+        """Check if sample points inside any polygon stay within max_depth of an edge.
+
+        Args:
+            seg: A LineSegment2D to test.
+            polygons: A list of Polygon2D objects to test against.
+            max_depth: Maximum allowed distance from a polygon's boundary for
+                any sample point that falls inside that polygon.
+            step: Distance interval along the segment at which to sample
+                points. (Default: 0.1).
+
+        Returns:
+            True if every interior sample point is within max_depth of its
+            containing polygon's edge, else False.
+        """
+        if seg.length <= 1e-6:
+            return True
+        cand_polys = [
+            poly for poly in polygons
+            if Polygon2D.overlapping_bounding_rect(poly, seg, 0)
+        ]
+        if not cand_polys:
+            return True
+        sample_pts = seg.subdivide(step)[1:-1] or [seg.midpoint]
+        for pt in sample_pts:
+            for poly in cand_polys:
+                if poly.is_point_inside_bound_rect(pt):
+                    if poly.distance_from_edge_to_point(pt) > max_depth:
+                        return False
+        return True
+
+    @staticmethod
+    def _cl_is_seg_along_wall(seg, polygons, max_dist, step=0.25):
+        """Check if sample points along a segment stay within max_dist of a wall.
+
+        Args:
+            seg: A LineSegment2D to test.
+            polygons: A list of Polygon2D objects whose edges represent walls.
+            max_dist: Maximum allowed distance from each sample point to the
+                nearest polygon edge.
+            step: Distance interval along the segment at which to sample
+                points. (Default: 0.25).
+
+        Returns:
+            True if all sample points along the segment are within max_dist of
+            at least one polygon edge, else False.
+        """
+        if seg.length <= 1e-6:
+            return True
+        cand_polys = [
+            poly for poly in polygons
+            if Polygon2D.overlapping_bounding_rect(poly, seg, max_dist)
+        ]
+        if not cand_polys:
+            return False
+        sample_pts = seg.subdivide(step)[1:-1] or [seg.midpoint]
+        for pt in sample_pts:
+            near_wall = any(
+                poly.min.x - max_dist <= pt.x <= poly.max.x + max_dist and
+                poly.min.y - max_dist <= pt.y <= poly.max.y + max_dist and
+                poly.distance_from_edge_to_point(pt) <= max_dist
+                for poly in cand_polys)
+            if not near_wall:
+                return False
+        return True
+
+    @staticmethod
+    def _cl_is_parallel(vec_a, vec_b, angle_tolerance):
+        """Check if two vectors are parallel or anti-parallel within tolerance.
+
+        Args:
+            vec_a: First Vector2D to compare.
+            vec_b: Second Vector2D to compare.
+            angle_tolerance: Maximum angle difference in radians for the
+                vectors to be considered parallel.
+
+        Returns:
+            True if the angle between vec_a and vec_b is within angle_tolerance
+            of 0 or pi, else False.
+        """
+        ang = vec_a.angle(vec_b)
+        return ang <= angle_tolerance or abs(math.pi - ang) <= angle_tolerance
+
+    @staticmethod
+    def _cl_gap_centerline(
+        seg_a, seg_b, max_gap, tolerance, angle_tolerance, polygons=None
+    ):
+        """Get the 50/50 centerline LineSegment2D between two parallel facing edges.
+
+        Args:
+            seg_a: First LineSegment2D edge.
+            seg_b: Second LineSegment2D edge.
+            max_gap: Maximum perpendicular distance between edges to generate
+                a centerline.
+            tolerance: Minimum distance below which edges are considered
+                colinear or non-overlapping.
+            angle_tolerance: Maximum angle difference in radians for the edges
+                to be considered parallel.
+            polygons: Optional list of Polygon2D objects used to verify that
+                the midpoint lies outside all polygons and both sides of the
+                gap lie inside a polygon. (Default: None).
+
+        Returns:
+            A LineSegment2D down the center of the overlapping gap, or None if
+            the edges do not form a valid facing gap.
+        """
+        if not Polygon2D._cl_is_parallel(seg_a.v, seg_b.v, angle_tolerance):
+            return None
+
+        u = seg_a.v.normalize()
+        cpt = closest_point2d_on_line2d_infinite(seg_b.p1, seg_a)
+        perp_vec = seg_b.p1 - cpt
+        perp_dist = perp_vec.magnitude
+        if perp_dist <= tolerance or perp_dist > max_gap:
+            return None
+
+        b0 = (cpt - seg_a.p1).dot(u)
+        b1 = (seg_b.p2 - seg_a.p1).dot(u)
+        ov_start = max(0.0, min(b0, b1))
+        ov_end = min(seg_a.length, max(b0, b1))
+        if ov_end - ov_start <= tolerance:
+            return None
+
+        line = LineSegment2D.from_end_points(
+            seg_a.point_at_length(ov_start), seg_a.point_at_length(ov_end)
+        ).move(perp_vec * 0.5)
+
+        if polygons is not None:
+            mid = line.midpoint
+            if any(p.is_point_inside_bound_rect(mid) for p in polygons):
+                return None
+            probe = perp_vec.normalize() * ((perp_dist * 0.5) + tolerance * 2.0)
+            side_a, side_b = mid - probe, mid + probe
+            if not (any(p.is_point_inside_bound_rect(side_a) for p in polygons) and
+                    any(p.is_point_inside_bound_rect(side_b) for p in polygons)):
+                return None
+
+        return line
+
+    @staticmethod
+    def _cl_merge_colinear(
+        seg_entries, merge_gap, tolerance, angle_tolerance,
+        polygons=None, max_wall_dist=0.55
+    ):
+        """Merge strictly colinear (segment, poly_ids) entries across small gaps.
+
+        Args:
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            merge_gap: Maximum longitudinal gap distance across which two
+                colinear segments may be merged.
+            tolerance: Maximum perpendicular offset for two parallel segments
+                to be considered colinear.
+            angle_tolerance: Maximum angle difference in radians for segments
+                to be considered parallel.
+            polygons: Optional list of Polygon2D objects used to verify that
+                bridged gaps follow a wall and do not cut through rooms.
+                (Default: None).
+            max_wall_dist: Maximum allowed distance from a polygon edge when
+                merging across a gap. (Default: 0.55).
+
+        Returns:
+            A list of merged (LineSegment2D, set_of_poly_indices) tuples.
+        """
+        if not seg_entries:
+            return []
+
+        groups = []
+        for seg, p_ids in seg_entries:
+            placed = False
+            for ref_ray, items in groups:
+                u = ref_ray.v
+                if Polygon2D._cl_is_parallel(seg.v, u, angle_tolerance):
+                    cpt = closest_point2d_on_line2d_infinite(seg.p1, ref_ray)
+                    if seg.p1.distance_to_point(cpt) <= tolerance:
+                        signed_perp = (seg.p1 - cpt).dot(u.cross())
+                        t0 = (cpt - ref_ray.p).dot(u)
+                        t1 = (seg.p2 - ref_ray.p).dot(u)
+                        items.append(
+                            (min(t0, t1), max(t0, t1), signed_perp, seg.length, p_ids))
+                        placed = True
+                        break
+            if not placed:
+                ref_ray = Ray2D(seg.p1, seg.v.normalize())
+                groups.append((ref_ray, [(0.0, seg.length, 0.0, seg.length, p_ids)]))
+
+        merged = []
+        for ref_ray, items in groups:
+            u = ref_ray.v
+            total_len = sum(item[3] for item in items)
+            avg_perp = sum(item[2] * item[3] for item in items) / total_len \
+                if total_len > 0 else 0.0
+            shifted_origin = ref_ray.p.move(u.cross() * avg_perp)
+
+            intervals = sorted((item[0], item[1], item[4]) for item in items)
+            cur_start, cur_end = intervals[0][0], intervals[0][1]
+            cur_polys = set(intervals[0][2])
+
+            for start, end, p_ids in intervals[1:]:
+                gap = start - cur_end
+                can_merge = gap <= merge_gap
+                if can_merge and gap > tolerance and polygons is not None:
+                    bridge_seg = LineSegment2D(
+                        shifted_origin.move(u * cur_end), u * gap)
+                    along_wall = Polygon2D._cl_is_seg_along_wall(
+                        bridge_seg, polygons, max_wall_dist)
+                    if cur_polys == set(p_ids):
+                        can_merge = along_wall
+                    else:
+                        can_merge = along_wall and Polygon2D._cl_is_seg_clear_of_polys(
+                            bridge_seg, polygons, max_allowed_incursion=0.0,
+                            step=max(tolerance * 2.0, 0.02))
+
+                if can_merge:
+                    cur_end = max(cur_end, end)
+                    cur_polys.update(p_ids)
+                else:
+                    merged.append((
+                        LineSegment2D(
+                            shifted_origin.move(u * cur_start),
+                            u * (cur_end - cur_start)),
+                        cur_polys))
+                    cur_start, cur_end, cur_polys = start, end, set(p_ids)
+
+            merged.append((
+                LineSegment2D(
+                    shifted_origin.move(u * cur_start),
+                    u * (cur_end - cur_start)),
+                cur_polys))
+
+        return merged
+
+    @staticmethod
+    def _cl_ray_seg_intersection(origin, unit_dir, seg, target_pad):
+        """Get the forward intersection of a ray with a padded target segment.
+
+        Args:
+            origin: A Point2D for the ray origin.
+            unit_dir: A normalized Vector2D for the ray direction.
+            seg: A target LineSegment2D to intersect.
+            target_pad: Maximum allowed distance past either endpoint of seg
+                for a corner-extension hit to be accepted.
+
+        Returns:
+            A tuple of (distance, hit_pt, is_direct_hit) where distance is the
+            float distance from origin to hit_pt, hit_pt is the intersection
+            Point2D, and is_direct_hit is a boolean indicating whether hit_pt
+            lands directly on seg. Returns (None, None, False) if no valid
+            forward intersection exists.
+        """
+        hit_pt = intersect_line2d_infinite(Ray2D(origin, unit_dir), seg)
+        if hit_pt is None:
+            return None, None, False
+
+        t = (hit_pt - origin).dot(unit_dir)
+        if t <= 1e-6:
+            return None, None, False
+
+        dist_to_seg = seg.distance_to_point(hit_pt)
+        if dist_to_seg > target_pad:
+            return None, None, False
+
+        return t, hit_pt, dist_to_seg <= 1e-4
+
+    @staticmethod
+    def _cl_extend_segments(
+        seg_entries, max_direct_ext, max_corner_ext, target_pad,
+        polygons, max_incursion, tolerance=0.01
+    ):
+        """Extend segment endpoints to meet intersecting centerlines.
+
+        Args:
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            max_direct_ext: Maximum extension distance for a direct T-junction
+                hit on another segment.
+            max_corner_ext: Maximum extension distance for a corner hit landing
+                within target_pad of another segment's endpoint.
+            target_pad: Padding distance past target segment endpoints used to
+                detect L-corners.
+            polygons: A list of Polygon2D objects used to prevent extensions
+                from cutting deeply through rooms.
+            max_incursion: Maximum allowed extension length inside polygons.
+            tolerance: Minimum segment length and sampling tolerance.
+                (Default: 0.01).
+
+        Returns:
+            A list of extended (LineSegment2D, set_of_poly_indices) tuples.
+        """
+        extended = []
+        n = len(seg_entries)
+        prox_limit = max_direct_ext * 1.5
+        step = max(tolerance * 2.0, 0.02)
+
+        for i in range(n):
+            seg_a, polys_a = seg_entries[i]
+            if seg_a.length <= tolerance:
+                continue
+
+            u = seg_a.v.normalize()
+            new_pts = []
+            for ep, ray_dir in ((seg_a.p1, -u), (seg_a.p2, u)):
+                direct_pt, min_direct_d = None, inf
+                corner_pt, min_corner_d = None, inf
+
+                for j in range(n):
+                    if i == j:
+                        continue
+                    seg_b, polys_b = seg_entries[j]
+                    if seg_b.length <= tolerance or not (polys_a & polys_b):
+                        continue
+
+                    if seg_b.distance_to_point(ep) <= prox_limit:
+                        dist, hit, direct = Polygon2D._cl_ray_seg_intersection(
+                            ep, ray_dir, seg_b, target_pad)
+                        limit = max_direct_ext if direct else max_corner_ext
+                        if dist is not None and dist <= limit:
+                            ext_seg = LineSegment2D.from_end_points(ep, hit)
+                            if Polygon2D._cl_is_seg_clear_of_polys(
+                                    ext_seg, polygons, max_incursion, step):
+                                if direct and dist < min_direct_d:
+                                    min_direct_d, direct_pt = dist, hit
+                                elif not direct and dist < min_corner_d:
+                                    min_corner_d, corner_pt = dist, hit
+
+                new_pts.append(
+                    direct_pt if direct_pt is not None else (
+                        corner_pt if corner_pt is not None else ep))
+
+            extended.append((LineSegment2D.from_end_points(new_pts[0], new_pts[1]), polys_a))
+
+        return extended
+
+    @staticmethod
+    def _cl_connect_stepped_t_junctions(
+        seg_entries, max_step_ext, polygons, tolerance=0.01
+    ):
+        """Extend endpoints past a T-junction to meet a stepped perpendicular line.
+
+        Args:
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            max_step_ext: Maximum extension distance to close a stepped
+                T-junction.
+            polygons: A list of Polygon2D objects used to check incursion.
+            tolerance: Minimum extension and segment length tolerance.
+                (Default: 0.01).
+
+        Returns:
+            A list of updated (LineSegment2D, set_of_poly_indices) tuples.
+        """
+        updated = []
+        n = len(seg_entries)
+
+        for i in range(n):
+            seg_a, polys_a = seg_entries[i]
+            if seg_a.length <= tolerance:
+                updated.append((seg_a, polys_a))
+                continue
+
+            u = seg_a.v.normalize()
+            new_pts = []
+            for ep, ray_dir in ((seg_a.p1, -u), (seg_a.p2, u)):
+                best_pt, best_d = ep, 0.0
+                for j in range(n):
+                    if i == j:
+                        continue
+                    seg_b, polys_b = seg_entries[j]
+                    if seg_b.length <= tolerance or not (polys_a & polys_b):
+                        continue
+
+                    dist, hit, _ = Polygon2D._cl_ray_seg_intersection(
+                        ep, ray_dir, seg_b, target_pad=max_step_ext)
+                    if dist is not None and tolerance < dist <= max_step_ext and \
+                            dist > best_d:
+                        ext_seg = LineSegment2D.from_end_points(ep, hit)
+                        if Polygon2D._cl_is_seg_clear_of_polys(
+                                ext_seg, polygons, max_step_ext * 0.5):
+                            best_d, best_pt = dist, hit
+                new_pts.append(best_pt)
+
+            updated.append((LineSegment2D.from_end_points(new_pts[0], new_pts[1]), polys_a))
+
+        return updated
+
+    @staticmethod
+    def _cl_endpoint_connections(seg, seg_idx, seg_entries, tolerance):
+        """Check whether each endpoint of seg touches another centerline.
+
+        Args:
+            seg: A LineSegment2D whose endpoints will be tested.
+            seg_idx: Index of seg in seg_entries to exclude from the check.
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            tolerance: Maximum distance at which an endpoint is considered
+                connected.
+
+        Returns:
+            A tuple of (p1_connected, p2_connected) booleans.
+        """
+        p1, p2 = seg.p1, seg.p2
+        p1_conn, p2_conn = False, False
+        for k, (other, _) in enumerate(seg_entries):
+            if k == seg_idx:
+                continue
+            if not p1_conn and \
+                    other.min.x - tolerance <= p1.x <= other.max.x + tolerance and \
+                    other.min.y - tolerance <= p1.y <= other.max.y + tolerance and \
+                    other.distance_to_point(p1) <= tolerance:
+                p1_conn = True
+            if not p2_conn and \
+                    other.min.x - tolerance <= p2.x <= other.max.x + tolerance and \
+                    other.min.y - tolerance <= p2.y <= other.max.y + tolerance and \
+                    other.distance_to_point(p2) <= tolerance:
+                p2_conn = True
+            if p1_conn and p2_conn:
+                break
+        return p1_conn, p2_conn
+
+    @staticmethod
+    def _cl_has_parallel_neighbor(
+        test_seg, skip_indices, seg_entries, max_gap, angle_tolerance
+    ):
+        """Check if another parallel centerline already covers test_seg.
+
+        Args:
+            test_seg: A candidate LineSegment2D to check.
+            skip_indices: A set of indices in seg_entries to ignore.
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            max_gap: Maximum distance from test_seg's midpoint to another
+                parallel segment to consider it covered.
+            angle_tolerance: Maximum angle difference in radians for segments
+                to be considered parallel.
+
+        Returns:
+            True if a parallel neighbor outside skip_indices lies within
+            max_gap of test_seg's midpoint, else False.
+        """
+        mid = test_seg.midpoint
+        for k, (other, _) in enumerate(seg_entries):
+            if k in skip_indices:
+                continue
+            if not Polygon2D._cl_is_parallel(test_seg.v, other.v, angle_tolerance):
+                continue
+            if other.distance_to_point(mid) <= max_gap:
+                return True
+        return False
+
+    @staticmethod
+    def _cl_extend_middle_to_longer_wall(
+        seg_entries, all_segs, polygons, max_gap,
+        max_overhang_extension=None, tolerance=0.01,
+        angle_tolerance=math.radians(1.0)
+    ):
+        """Extend free endpoints of centerlines to match a protruding parallel wall.
+
+        Args:
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            all_segs: A flat list of all LineSegment2D edges from the input
+                polygons.
+            polygons: A list of Polygon2D objects used to ensure extensions do
+                not enter rooms.
+            max_gap: Maximum wall gap distance used to locate flanking walls.
+            max_overhang_extension: Optional maximum distance to extend a free
+                endpoint. If None, no limit is applied. (Default: None).
+            tolerance: Minimum protrusion and connection tolerance.
+                (Default: 0.01).
+            angle_tolerance: Maximum angle difference in radians for segments
+                to be considered parallel. (Default: 1 degree in radians).
+
+        Returns:
+            A list of updated (LineSegment2D, set_of_poly_indices) tuples.
+        """
+        result = []
+        for i, (seg, polys_a) in enumerate(seg_entries):
+            p1_conn, p2_conn = Polygon2D._cl_endpoint_connections(
+                seg, i, seg_entries, tolerance * 2.0)
+            if p1_conn and p2_conn:
+                result.append((seg, polys_a))
+                continue
+
+            u = seg.v.normalize()
+            normal = u.cross()
+            new_p1, new_p2 = seg.p1, seg.p2
+
+            free_endpoints = []
+            if not p1_conn:
+                free_endpoints.append(('p1', seg.p1, -u))
+            if not p2_conn:
+                free_endpoints.append(('p2', seg.p2, u))
+
+            for end_tag, fp, out_dir in free_endpoints:
+                sample_pt = fp.move(-out_dir * min(tolerance * 5.0, seg.length * 0.25))
+                left_edge, right_edge = None, None
+                min_left_d = max_gap * 0.75
+                min_right_d = max_gap * 0.75
+
+                for r_seg in all_segs:
+                    if not Polygon2D._cl_is_parallel(r_seg.v, u, angle_tolerance):
+                        continue
+                    cp = r_seg.closest_point(sample_pt)
+                    d = sample_pt.distance_to_point(cp)
+                    if d > max_gap * 0.75:
+                        continue
+
+                    proj_t = (sample_pt - r_seg.p1).dot(r_seg.v.normalize())
+                    if proj_t < -tolerance or proj_t > r_seg.length + tolerance:
+                        continue
+
+                    side = (cp - sample_pt).dot(normal)
+                    if side > 0 and d < min_left_d:
+                        min_left_d, left_edge = d, r_seg
+                    elif side < 0 and d < min_right_d:
+                        min_right_d, right_edge = d, r_seg
+
+                if left_edge is None or right_edge is None:
+                    continue
+
+                left_reach = max((pt - fp).dot(out_dir) for pt in left_edge.endpoints)
+                right_reach = max((pt - fp).dot(out_dir) for pt in right_edge.endpoints)
+
+                protrusion = 0.0
+                if abs(left_reach) <= max_gap * 0.5 and \
+                        (right_reach - left_reach) > tolerance:
+                    protrusion = right_reach
+                elif abs(right_reach) <= max_gap * 0.5 and \
+                        (left_reach - right_reach) > tolerance:
+                    protrusion = left_reach
+
+                within_limit = (max_overhang_extension is None or
+                                protrusion <= max_overhang_extension)
+                if protrusion > tolerance and within_limit:
+                    cand_pt = fp.move(out_dir * protrusion)
+                    cand_ext = LineSegment2D.from_end_points(fp, cand_pt)
+                    if (Polygon2D._cl_is_seg_clear_of_polys(
+                            cand_ext, polygons, max_allowed_incursion=0.0,
+                            step=max(tolerance * 2.0, 0.02)) and
+                            not Polygon2D._cl_has_parallel_neighbor(
+                                cand_ext, {i}, seg_entries, max_gap, angle_tolerance)):
+                        if end_tag == 'p1':
+                            new_p1 = cand_pt
+                        else:
+                            new_p2 = cand_pt
+
+            result.append((LineSegment2D.from_end_points(new_p1, new_p2), polys_a))
+
+        return result
+
+    @staticmethod
+    def _cl_snap_almost_colinear_and_bridge(
+        seg_entries, max_offset, max_bridge_gap, polygons,
+        max_wall_dist, tolerance=0.01, angle_tolerance=math.radians(1.0)
+    ):
+        """Cluster almost-colinear segments, snap to dominant axis, and bridge gaps.
+
+        Args:
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            max_offset: Maximum perpendicular offset between parallel segments
+                to group them into the same wall chain.
+            max_bridge_gap: Maximum longitudinal gap distance across which
+                segments in a chain may be bridged.
+            polygons: A list of Polygon2D objects used to validate wall
+                proximity and shallow notch crossings.
+            max_wall_dist: Maximum allowed distance from a polygon edge for a
+                bridged span.
+            tolerance: Minimum distance tolerance for colinearity and segment
+                length. (Default: 0.01).
+            angle_tolerance: Maximum angle difference in radians for segments
+                to be considered parallel. (Default: 1 degree in radians).
+
+        Returns:
+            A list of snapped and bridged (LineSegment2D, set_of_poly_indices)
+            tuples.
+        """
+        n = len(seg_entries)
+        if n <= 1:
+            return seg_entries
+
+        # build adjacency graph of almost-colinear related segments
+        adj = [[] for _ in range(n)]
+        for i in range(n):
+            seg_a, polys_a = seg_entries[i]
+            u_a = seg_a.v.normalize()
+
+            for j in range(i + 1, n):
+                seg_b, polys_b = seg_entries[j]
+                if not (polys_a & polys_b):
+                    continue
+                if not Polygon2D._cl_is_parallel(seg_a.v, seg_b.v, angle_tolerance):
+                    continue
+
+                cpt = closest_point2d_on_line2d_infinite(seg_b.p1, seg_a)
+                perp_dist = seg_b.p1.distance_to_point(cpt)
+                if perp_dist > max_offset:
+                    continue
+
+                # avoid snapping a long independent wall onto another axis inside a polygon
+                if perp_dist > tolerance and polys_a != polys_b:
+                    if seg_a.length >= seg_b.length:
+                        long_seg, short_seg = seg_a, seg_b
+                    else:
+                        long_seg, short_seg = seg_b, seg_a
+
+                    if short_seg.length >= max_wall_dist * 6.0 and \
+                            short_seg.length >= long_seg.length * 0.4:
+                        proj_mid = closest_point2d_on_line2d_infinite(
+                            short_seg.midpoint, long_seg)
+                        if any(p.is_point_inside_bound_rect(proj_mid)
+                               for p in polygons):
+                            continue
+
+                t0 = (cpt - seg_a.p1).dot(u_a)
+                t1 = (seg_b.p2 - seg_a.p1).dot(u_a)
+                b_min, b_max = min(t0, t1), max(t0, t1)
+                if b_min > seg_a.length:
+                    long_gap = b_min - seg_a.length
+                    p_near_a = seg_a.p2
+                    p_near_b = seg_b.p1 if t0 < t1 else seg_b.p2
+                elif b_max < 0.0:
+                    long_gap = -b_max
+                    p_near_a = seg_a.p1
+                    p_near_b = seg_b.p2 if t0 < t1 else seg_b.p1
+                else:
+                    long_gap = 0.0
+                    p_near_a, p_near_b = seg_a.midpoint, seg_b.midpoint
+
+                if long_gap > max_bridge_gap:
+                    continue
+                if long_gap > tolerance:
+                    gap_seg = LineSegment2D.from_end_points(p_near_a, p_near_b)
+                    if not Polygon2D._cl_is_seg_along_wall(
+                            gap_seg, polygons, max_wall_dist):
+                        continue
+
+                adj[i].append(j)
+                adj[j].append(i)
+
+        visited = [False] * n
+        result = []
+        for start_idx in range(n):
+            if visited[start_idx]:
+                continue
+
+            comp = []
+            stack = [start_idx]
+            visited[start_idx] = True
+            while stack:
+                curr = stack.pop()
+                comp.append(curr)
+                for nxt in adj[curr]:
+                    if not visited[nxt]:
+                        visited[nxt] = True
+                        stack.append(nxt)
+
+            if len(comp) == 1:
+                result.append(seg_entries[start_idx])
+                continue
+
+            comp_set = set(comp)
+            ref_seg, _ = seg_entries[comp[0]]
+            u = ref_seg.v.normalize()
+            normal = u.cross()
+            origin = ref_seg.p1
+
+            # identify the dominant colinear sub-axis by cumulative segment length
+            sub_axes = []
+            for idx in comp:
+                seg, _ = seg_entries[idx]
+                signed_perp = (seg.p1 - origin).dot(normal)
+                placed = False
+                for axis in sub_axes:
+                    if abs(signed_perp - (axis[0] / axis[1])) <= tolerance:
+                        axis[0] += signed_perp * seg.length
+                        axis[1] += seg.length
+                        placed = True
+                        break
+                if not placed:
+                    sub_axes.append([signed_perp * seg.length, seg.length])
+
+            dominant_axis = max(sub_axes, key=lambda a: a[1])
+            dom_origin = origin.move(normal * (dominant_axis[0] / dominant_axis[1]))
+
+            # project all segments in the component onto the dominant axis
+            intervals = []
+            for idx in comp:
+                seg, p_ids = seg_entries[idx]
+                t0 = (seg.p1 - dom_origin).dot(u)
+                t1 = (seg.p2 - dom_origin).dot(u)
+                intervals.append((min(t0, t1), max(t0, t1), set(p_ids)))
+            intervals.sort(key=lambda x: x[0])
+
+            # merge and bridge consecutive intervals along the dominant axis
+            cur_start, cur_end, cur_polys = intervals[0]
+            for s_t, e_t, p_ids in intervals[1:]:
+                gap = s_t - cur_end
+                if gap <= max_bridge_gap:
+                    can_bridge = True
+                    if gap > tolerance:
+                        bridge_seg = LineSegment2D(
+                            dom_origin.move(u * cur_end), u * gap)
+                        if not Polygon2D._cl_is_seg_along_wall(
+                                bridge_seg, polygons, max_wall_dist):
+                            can_bridge = False
+                        elif Polygon2D._cl_has_parallel_neighbor(
+                                bridge_seg, comp_set, seg_entries, max_wall_dist,
+                                angle_tolerance):
+                            can_bridge = False
+                        elif cur_polys != p_ids:
+                            can_bridge = Polygon2D._cl_is_seg_shallow_in_polys(
+                                bridge_seg, polygons, max_depth=max_offset,
+                                step=max(tolerance * 5.0, 0.05))
+                    if can_bridge:
+                        cur_end = max(cur_end, e_t)
+                        cur_polys = cur_polys | p_ids
+                        continue
+
+                if cur_end - cur_start > tolerance:
+                    result.append((
+                        LineSegment2D(
+                            dom_origin.move(u * cur_start),
+                            u * (cur_end - cur_start)),
+                        cur_polys))
+                cur_start, cur_end, cur_polys = s_t, e_t, p_ids
+
+            if cur_end - cur_start > tolerance:
+                result.append((
+                    LineSegment2D(
+                        dom_origin.move(u * cur_start),
+                        u * (cur_end - cur_start)),
+                    cur_polys))
+
+        return result
+
+    @staticmethod
+    def _cl_trim_dangling_overshoots(seg_entries, max_stub, tolerance=0.01):
+        """Trim short unconnected dangling stubs that overshoot past a T-junction.
+
+        Args:
+            seg_entries: A list of (LineSegment2D, set_of_poly_indices) tuples.
+            max_stub: Maximum length of a free-endpoint overshoot stub to trim
+                back to an intersecting centerline.
+            tolerance: Minimum distance tolerance for intersection and
+                remaining segment length. (Default: 0.01).
+
+        Returns:
+            A list of trimmed (LineSegment2D, set_of_poly_indices) tuples.
+        """
+        trimmed = []
+        n = len(seg_entries)
+
+        for i in range(n):
+            seg_a, polys_a = seg_entries[i]
+            p1_conn, p2_conn = Polygon2D._cl_endpoint_connections(
+                seg_a, i, seg_entries, tolerance * 2.0)
+            if p1_conn and p2_conn:
+                trimmed.append((seg_a, polys_a))
+                continue
+
+            u = seg_a.v.normalize()
+            p1, p2 = seg_a.p1, seg_a.p2
+            for j in range(n):
+                if i == j:
+                    continue
+                seg_b, polys_b = seg_entries[j]
+                if not (polys_a & polys_b):
+                    continue
+
+                hit_pt = intersect_line2d_infinite(seg_a, seg_b)
+                if hit_pt is None or seg_b.distance_to_point(hit_pt) > tolerance:
+                    continue
+
+                t = (hit_pt - seg_a.p1).dot(u)
+                if not p1_conn and tolerance < t <= max_stub:
+                    p1 = hit_pt
+                elif not p2_conn and \
+                        (seg_a.length - max_stub) <= t < (seg_a.length - tolerance):
+                    p2 = hit_pt
+
+            if p1.distance_to_point(p2) > tolerance:
+                trimmed.append((LineSegment2D.from_end_points(p1, p2), polys_a))
+
+        return trimmed
+
+    @staticmethod
     def _bounding_domain_x(geometries):
         """Get minimum and maximum X coordinates of multiple polygons."""
         min_x, max_x = geometries[0].min.x, geometries[0].max.x

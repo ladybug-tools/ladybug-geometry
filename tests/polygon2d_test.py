@@ -1246,3 +1246,165 @@ def test_gap_crossing_boundary():
     bound_polygons = Polygon2D.gap_crossing_boundary(polygons, 0.25, 0.01)
     assert len(bound_polygons) == 1
     assert bound_polygons[0].area > 1600
+
+
+def test_centerline_segments():
+    """Test the centerline_segments method on four rooms with offset T-junctions.
+
+    The four rectangular rooms form a continuous horizontal gap with two offset
+    vertical gaps meeting it from opposite sides, verifying that colinear segments
+    merge across T-junctions and perpendicular centerlines extend to meet them.
+    """
+    poly_1 = Polygon2D.from_array((
+        (3.0, 0.0), (3.0, 3.0), (0.0, 3.0), (0.0, 0.0)
+    ))
+    poly_2 = Polygon2D.from_array((
+        (9.3, 0.0), (9.3, 3.0), (3.3, 3.0), (3.3, 0.0)
+    ))
+    poly_3 = Polygon2D.from_array((
+        (5.0, 3.3), (5.0, 6.3), (0.0, 6.3), (0.0, 3.3)
+    ))
+    poly_4 = Polygon2D.from_array((
+        (9.3, 3.3), (9.3, 6.3), (5.3, 6.3), (5.3, 3.3)
+    ))
+    polygons = [poly_1, poly_2, poly_3, poly_4]
+
+    centerlines = Polygon2D.centerline_segments(
+        polygons, max_gap=0.5, tolerance=0.01, angle_tolerance=math.radians(1.0)
+    )
+
+    assert len(centerlines) == 3
+    for seg in centerlines:
+        assert isinstance(seg, LineSegment2D)
+
+    expected = [
+        LineSegment2D(Point2D(3.15, 0.0), Vector2D(0.0, 3.15)),
+        LineSegment2D(Point2D(9.3, 3.15), Vector2D(-9.3, 0.0)),
+        LineSegment2D(Point2D(5.15, 3.15), Vector2D(0.0, 3.15)),
+    ]
+    for exp_seg in expected:
+        assert any(seg.is_equivalent(exp_seg, 0.01) for seg in centerlines)
+
+
+def test_centerline_segments_notch():
+    """Test the centerline_segments method when a wall notch protrudes into a gap.
+
+    The upper-right room protrudes into the vertical gap between rooms, creating a
+    narrower offset section. The method should snap the offset segment to the
+    dominant vertical axis, bridge the notch cleanly without leaving jog stubs,
+    and connect the horizontal T-junction.
+    """
+    poly_1 = Polygon2D.from_array((
+        (0.0, 0.0), (4.0, 0.0), (4.0, 10.0), (0.0, 10.0)
+    ))
+    poly_2 = Polygon2D.from_array((
+        (4.3, 5.3), (9.0, 5.3), (9.0, 10.0), (4.3, 10.0),
+        (4.3, 8.0), (4.12, 8.0), (4.12, 6.8), (4.3, 6.8)
+    ))
+    poly_3 = Polygon2D.from_array((
+        (4.3, 0.0), (9.0, 0.0), (9.0, 5.0), (4.3, 5.0)
+    ))
+    polygons = [poly_1, poly_2, poly_3]
+
+    centerlines = Polygon2D.centerline_segments(
+        polygons, max_gap=0.5, tolerance=0.01, angle_tolerance=math.radians(1.0)
+    )
+
+    assert len(centerlines) == 2
+    for seg in centerlines:
+        assert isinstance(seg, LineSegment2D)
+
+    expected = [
+        LineSegment2D(Point2D(4.15, 0.0), Vector2D(0.0, 10.0)),
+        LineSegment2D(Point2D(4.15, 5.15), Vector2D(4.85, 0.0)),
+    ]
+    for exp_seg in expected:
+        assert any(seg.is_equivalent(exp_seg, 0.01) for seg in centerlines)
+
+
+def test_centerline_segments_notch_and_overhang():
+    """Test the centerline_segments method with a notch and non-flush parallel walls.
+
+    The upper-right room protrudes into the vertical gap (notch), while the left
+    room extends 2.0 m past the upper-right room vertically and the lower-right
+    room extends 2.0 m past it horizontally. The method should bridge the notch
+    and extend both free endpoints to match the longer walls unless capped by
+    max_overhang_extension.
+    """
+    poly_1 = Polygon2D.from_array((
+        (0.0, 0.0), (4.0, 0.0), (4.0, 12.0), (0.0, 12.0)
+    ))
+    poly_2 = Polygon2D.from_array((
+        (4.3, 5.3), (9.0, 5.3), (9.0, 10.0), (4.3, 10.0),
+        (4.3, 8.0), (4.12, 8.0), (4.12, 6.8), (4.3, 6.8)
+    ))
+    poly_3 = Polygon2D.from_array((
+        (4.3, 0.0), (11.0, 0.0), (11.0, 5.0), (4.3, 5.0)
+    ))
+    polygons = [poly_1, poly_2, poly_3]
+
+    # default (unlimited overhang extension)
+    centerlines = Polygon2D.centerline_segments(
+        polygons, max_gap=0.5, tolerance=0.01, angle_tolerance=math.radians(1.0)
+    )
+
+    assert len(centerlines) == 2
+    for seg in centerlines:
+        assert isinstance(seg, LineSegment2D)
+
+    expected = [
+        LineSegment2D(Point2D(4.15, 0.0), Vector2D(0.0, 12.0)),
+        LineSegment2D(Point2D(4.15, 5.15), Vector2D(6.85, 0.0)),
+    ]
+    for exp_seg in expected:
+        assert any(seg.is_equivalent(exp_seg, 0.01) for seg in centerlines)
+
+    # capped overhang extension below the 2.0 m protrusions
+    capped = Polygon2D.centerline_segments(
+        polygons, max_gap=0.5, max_overhang_extension=1.0,
+        tolerance=0.01, angle_tolerance=math.radians(1.0)
+    )
+
+    assert len(capped) == 2
+    expected_capped = [
+        LineSegment2D(Point2D(4.15, 0.0), Vector2D(0.0, 10.0)),
+        LineSegment2D(Point2D(4.15, 5.15), Vector2D(4.85, 0.0)),
+    ]
+    for exp_seg in expected_capped:
+        assert any(seg.is_equivalent(exp_seg, 0.01) for seg in capped)
+
+
+def test_centerline_segments_zero_gap_notch():
+    """Test the centerline_segments method when a notch completely blocks a gap.
+
+    The upper-right room protrudes all the way across the vertical gap to touch
+    the left room, splitting the upper gap into two separate segments. The method
+    should still bridge across the blocking notch into a single continuous
+    vertical centerline and connect the horizontal T-junction.
+    """
+    poly_1 = Polygon2D.from_array((
+        (0.0, 0.0), (4.0, 0.0), (4.0, 10.0), (0.0, 10.0)
+    ))
+    poly_2 = Polygon2D.from_array((
+        (4.3, 5.3), (9.0, 5.3), (9.0, 10.0), (4.3, 10.0),
+        (4.3, 8.0), (4.0, 8.0), (4.0, 6.8), (4.3, 6.8)
+    ))
+    poly_3 = Polygon2D.from_array((
+        (4.3, 0.0), (9.0, 0.0), (9.0, 5.0), (4.3, 5.0)
+    ))
+    polygons = [poly_1, poly_2, poly_3]
+
+    centerlines = Polygon2D.centerline_segments(
+        polygons, max_gap=0.5, tolerance=0.01, angle_tolerance=math.radians(1.0)
+    )
+
+    assert len(centerlines) == 2
+    for seg in centerlines:
+        assert isinstance(seg, LineSegment2D)
+
+    expected = [
+        LineSegment2D(Point2D(4.15, 0.0), Vector2D(0.0, 10.0)),
+        LineSegment2D(Point2D(4.15, 5.15), Vector2D(4.85, 0.0)),
+    ]
+    for exp_seg in expected:
+        assert any(seg.is_equivalent(exp_seg, 0.01) for seg in centerlines)
