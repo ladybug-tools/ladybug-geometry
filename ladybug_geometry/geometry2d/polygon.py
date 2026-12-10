@@ -2396,7 +2396,7 @@ class Polygon2D(Base2DIn2D):
                 op1, op2 = o_seg.p1, o_seg.p2
                 # quick endpoint rejection
                 if (b1[0] <= op1.x <= b1[1] and b1[2] <= op1.y <= b1[3]) or \
-                    (b1[0] <= op2.x <= b1[1] and b1[2] <= op2.y <= b1[3]):
+                        (b1[0] <= op2.x <= b1[1] and b1[2] <= op2.y <= b1[3]):
                     dist, pts = closest_end_point2d_between_line2d(e_seg, o_seg)
                     if tolerance < dist <= min_separation:
                         joining_segs.append(LineSegment2D.from_end_points(*pts))
@@ -2784,8 +2784,8 @@ class Polygon2D(Base2DIn2D):
 
     @staticmethod
     def centerline_segments(
-        polygons, max_gap=0.55, max_overhang_extension=None, merge_colinear=True,
-        include_same_polygon=True, tolerance=0.01, angle_tolerance=math.radians(1.0)
+        polygons, max_gap, tolerance, angle_tolerance,
+        max_overhang_extension=None, merge_colinear=True, include_same_polygon=True
     ):
         """Get LineSegment2Ds down the center of gaps between parallel polygon edges.
 
@@ -2797,7 +2797,11 @@ class Polygon2D(Base2DIn2D):
             polygons: A list or tuple of Polygon2D objects for which centerlines
                 will be generated.
             max_gap: The maximum gap distance between parallel facing edges for
-                which a centerline will be generated. (Default: 0.55).
+                which a centerline will be generated.
+            tolerance: The minimum distance between points at which they are
+                considered equivalent. (Default: 0.01).
+            angle_tolerance: The max angle difference in radians at which two
+                segments are considered parallel. (Default: 1 degree in radians).
             max_overhang_extension: Optional maximum distance to extend free
                 endpoints to match a protruding parallel wall. If None, no
                 limit is applied. (Default: None).
@@ -2806,10 +2810,6 @@ class Polygon2D(Base2DIn2D):
             include_same_polygon: Boolean to note whether gaps between facing
                 edges of the same polygon should be included. Isolated dead-end
                 notches are still filtered out. (Default: True).
-            tolerance: The minimum distance between points at which they are
-                considered equivalent. (Default: 0.01).
-            angle_tolerance: The max angle difference in radians at which two
-                segments are considered parallel. (Default: 1 degree in radians).
 
         Returns:
             A list of LineSegment2D objects representing the generated centerlines.
