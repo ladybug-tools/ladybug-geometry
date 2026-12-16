@@ -1824,14 +1824,14 @@ class Polygon2D(Base2DIn2D):
         return False
 
     @staticmethod
-    def intersect_polygon_segments(polygon_list, tolerance):
+    def intersect_polygon_segments(polygon_list, tolerance, non_ortho_only=False):
         """Intersect the line segments of a Polygon2D array to ensure matching segments.
 
         Specifically, this method checks a list of polygons in a pairwise manner to
         see if one contains a vertex along an edge segment of the other within the
         given tolerance. If so, the method creates a co-located vertex at that point,
         partitioning the edge segment into two edge segments. Point ordering is
-        reserved within each Polygon2D and the order of Polygon2Ds within the input
+        preserved within each Polygon2D and the order of Polygon2Ds within the input
         polygon_list is also preserved.
 
         Args:
@@ -1839,18 +1839,23 @@ class Polygon2D(Base2DIn2D):
                 intersected with one another.
             tolerance: Distance within which two points are considered to be
                 co-located.
+            non_ortho_only: Boolean to note whether new vertices should only be
+                inserted into segments that are neither vertical nor horizontal
+                (aka. non-orthogonal), using intersect_non_ortho_segments instead
+                of intersect_segments. (Default: False).
 
         Returns:
             The input list of Polygon2D objects with extra vertices inserted
                 where necessary.
         """
+        intersect_func = Polygon2D.intersect_non_ortho_segments if non_ortho_only \
+            else Polygon2D.intersect_segments
         for i in range(len(polygon_list) - 1):
             # No need for j to start at 0 since two polygons are passed
             # and they are compared against one other within intersect_segments.
             for j in range(i + 1, len(polygon_list)):
                 polygon_list[i], polygon_list[j] = \
-                    Polygon2D.intersect_segments(polygon_list[i], polygon_list[j],
-                                                 tolerance)
+                    intersect_func(polygon_list[i], polygon_list[j], tolerance)
         return polygon_list
 
     @staticmethod
@@ -1922,6 +1927,77 @@ class Polygon2D(Base2DIn2D):
         polygon2 = Polygon2D._insert_updates_in_order(polygon2, polygon2_updates)
 
         return polygon1, polygon2
+
+    @staticmethod
+    def intersect_non_ortho_segments(polygon1, polygon2, tolerance):
+        """Intersect non-orthogonal line segments of two Polygon2Ds.
+
+        This method is similar to intersect_segments except that new vertices can
+        only be inserted in segments that are neither vertical nor horizontal
+        (aka. non-orthogonal). A segment is considered orthogonal when either
+        segment.max.x - segment.min.x <= tolerance or
+        segment.max.y - segment.min.y <= tolerance.
+
+        Args:
+            polygon1: First polygon to check.
+            polygon2: Second polygon to check.
+            tolerance: Distance within which two points are considered to be
+                co-located and within which segments are considered vertical or
+                horizontal.
+
+        Returns:
+            Two polygon objects with extra vertices inserted into non-orthogonal
+            segments if necessary.
+        """
+        # bounding rectangle check
+        if not Polygon2D.overlapping_bounding_rect(polygon1, polygon2, tolerance):
+            return polygon1, polygon2  # no overlap
+
+        # test if each point of polygon2 is within the tolerance distance of any
+        # non-orthogonal segment of polygon1, and vice versa
+        polygon1_updates = Polygon2D._non_ortho_segment_updates(
+            polygon1, polygon2, tolerance)
+        polygon2_updates = Polygon2D._non_ortho_segment_updates(
+            polygon2, polygon1, tolerance)
+
+        # apply any updates to polygon1
+        if polygon1_updates:
+            polygon1 = Polygon2D._insert_updates_in_order(polygon1, polygon1_updates)
+
+        # apply any updates to polygon2
+        if polygon2_updates:
+            polygon2 = Polygon2D._insert_updates_in_order(polygon2, polygon2_updates)
+
+        return polygon1, polygon2
+
+    @staticmethod
+    def _non_ortho_segment_updates(target_polygon, other_polygon, tolerance):
+        """Find vertices of other_polygon along non-ortho segments of target_polygon."""
+        updates = []
+        t_verts = target_polygon.vertices
+        other_verts = other_polygon.vertices
+        for i, seg in enumerate(target_polygon.segments):
+            p1, p2 = seg.p1, seg.p2
+            min_x = p1.x if p1.x < p2.x else p2.x
+            max_x = p2.x if p1.x < p2.x else p1.x
+            if max_x - min_x <= tolerance:
+                continue  # vertical segment
+            min_y = p1.y if p1.y < p2.y else p2.y
+            max_y = p2.y if p1.y < p2.y else p1.y
+            if max_y - min_y <= tolerance:
+                continue  # horizontal segment
+
+            b_min_x = min_x - tolerance
+            b_max_x = max_x + tolerance
+            b_min_y = min_y - tolerance
+            b_max_y = max_y + tolerance
+            for pt in other_verts:
+                if b_min_x <= pt.x <= b_max_x and b_min_y <= pt.y <= b_max_y:
+                    x = closest_point2d_on_line2d(pt, seg)
+                    if x.distance_to_point(pt) <= tolerance and \
+                            all(p.distance_to_point(x) > tolerance for p in t_verts):
+                        updates.append((i, x))
+        return updates
 
     @staticmethod
     def overlapping_bounding_rect(polygon1, polygon2, tolerance):

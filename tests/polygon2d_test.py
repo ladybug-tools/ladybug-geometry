@@ -1009,6 +1009,96 @@ def test_intersect_polygon_segments_abraham_bug():
         assert not polygon.is_self_intersecting
 
 
+def test_intersect_non_ortho_segments():
+    """Test that intersect_non_ortho_segments only inserts into non-orthogonal edges."""
+    tolerance = 0.02
+
+    # two orthogonal rectangles touching along a horizontal edge -> no vertices added
+    pts0 = (Point2D(1, 0), Point2D(4, 0), Point2D(4, 1.99), Point2D(1, 1.99))
+    polygon0 = Polygon2D(pts0)
+    pts1 = (Point2D(0, 2), Point2D(3, 2), Point2D(3, 4), Point2D(0, 4))
+    polygon1 = Polygon2D(pts1)
+
+    res0, res1 = Polygon2D.intersect_non_ortho_segments(polygon0, polygon1, tolerance)
+    assert len(res0.segments) == 4
+    assert len(res1.segments) == 4
+
+    # zero tolerance on exact orthogonal edges -> still no vertices added
+    pts0_exact = (Point2D(1, 0), Point2D(4, 0), Point2D(4, 2), Point2D(1, 2))
+    res0, res1 = Polygon2D.intersect_non_ortho_segments(
+        Polygon2D(pts0_exact), polygon1, 0)
+    assert len(res0.segments) == 4
+    assert len(res1.segments) == 4
+
+    # two polygons sharing a non-orthogonal (diagonal) edge -> vertices added to both
+    diag0 = Polygon2D((Point2D(0, 0), Point2D(4, 4), Point2D(2, 6), Point2D(-2, 2)))
+    diag1 = Polygon2D((Point2D(1, 1), Point2D(5, 5), Point2D(7, 3), Point2D(3, -1)))
+    res_d0, res_d1 = Polygon2D.intersect_non_ortho_segments(diag0, diag1, 0.01)
+    assert len(res_d0.segments) == 5
+    assert res_d0.vertices[1] == Point2D(1, 1)
+    assert len(res_d1.segments) == 5
+    assert res_d1.vertices[1] == Point2D(4, 4)
+
+    # mixed orthogonal and non-orthogonal polygon:
+    # vertex of orthogonal rectangle lies on diagonal hypotenuse of triangle, and
+    # corner of triangle lies on horizontal edge of rectangle
+    tri = Polygon2D((Point2D(0, 0), Point2D(4, 0), Point2D(0, 4)))
+    rect = Polygon2D((Point2D(2, 2), Point2D(6, 2), Point2D(6, 4), Point2D(2, 4)))
+    res_tri, res_rect = Polygon2D.intersect_non_ortho_segments(tri, rect, 0.01)
+    assert len(res_tri.segments) == 4
+    assert res_tri.vertices[2] == Point2D(2, 2)
+    assert len(res_rect.segments) == 4
+
+    # nearly horizontal segment within tolerance -> treated as orthogonal (no insert)
+    near_h = Polygon2D((Point2D(0, 0), Point2D(4, 0.01), Point2D(4, 4), Point2D(0, 4)))
+    adj_h = Polygon2D((Point2D(2, 0.005), Point2D(4, 0.01), Point2D(4, -2),
+                       Point2D(2, -2)))
+    res_nh, _ = Polygon2D.intersect_non_ortho_segments(near_h, adj_h, 0.02)
+    assert len(res_nh.segments) == 4
+
+    # slightly sloped segment exceeding tolerance -> treated as non-orthogonal (insert)
+    sloped = Polygon2D((Point2D(0, 0), Point2D(4, 0.05), Point2D(4, 4), Point2D(0, 4)))
+    adj_s = Polygon2D((Point2D(2, 0.025), Point2D(4, 0.05), Point2D(4, -2),
+                       Point2D(2, -2)))
+    res_sl, _ = Polygon2D.intersect_non_ortho_segments(sloped, adj_s, 0.02)
+    assert len(res_sl.segments) == 5
+
+
+def test_intersect_polygon_segments_non_ortho_only():
+    """Test intersect_polygon_segments with non_ortho_only=True."""
+    # 3 orthogonal rectangles -> non_ortho_only=True adds no vertices
+    pts0 = (Point2D(0, 2), Point2D(4, 2), Point2D(4, 4), Point2D(0, 4))
+    pts1 = (Point2D(0, 0), Point2D(2, 0), Point2D(2, 2), Point2D(0, 2))
+    pts2 = (Point2D(2, 0), Point2D(4, 0), Point2D(4, 2), Point2D(2, 2))
+    polygons = Polygon2D.intersect_polygon_segments(
+        [Polygon2D(pts0), Polygon2D(pts1), Polygon2D(pts2)], 0.01, non_ortho_only=True)
+    assert len(polygons[0].segments) == 4
+    assert len(polygons[1].segments) == 4
+    assert len(polygons[2].segments) == 4
+
+    # 3 angled rectangles -> non_ortho_only=True inserts vertex on diagonal segment
+    r2 = math.sqrt(2.0)
+    tolerance = 0.02
+    expected_point = Point2D(r2, 0)
+    a_pts0 = (Point2D(0, 0), Point2D(0.5 * r2 * 0.99, -0.5 * r2 * 0.99),
+              Point2D(1.5 * r2 * 0.99, 0.5 * r2 * 0.99), Point2D(r2, r2))
+    a_pts1 = (Point2D(0.5 * r2, -0.5 * r2), Point2D(r2, -r2),
+              Point2D(1.5 * r2, -0.5 * r2), expected_point)
+    a_pts2 = (expected_point, Point2D(1.5 * r2, -0.5 * r2),
+              Point2D(2 * r2, 0), Point2D(1.5 * r2, 0.5 * r2))
+    angled = Polygon2D.intersect_polygon_segments(
+        [Polygon2D(a_pts0), Polygon2D(a_pts1), Polygon2D(a_pts2)],
+        tolerance, non_ortho_only=True)
+    angled_all = Polygon2D.intersect_polygon_segments(
+        [Polygon2D(a_pts0), Polygon2D(a_pts1), Polygon2D(a_pts2)],
+        tolerance, non_ortho_only=False)
+    assert len(angled[0].segments) == 5
+    assert angled[0].segments[1].p2 == angled[0].vertices[2]
+    assert angled[0].segments[2].p1 == angled[0].vertices[2]
+    for p_non_ortho, p_all in zip(angled, angled_all):
+        assert p_non_ortho.vertices == p_all.vertices
+
+
 def test_polygon_is_equivalent():
     """Test if polygons are equivalent based on point equivalence."""
 
