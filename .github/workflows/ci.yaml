@@ -69,14 +69,12 @@ jobs:
           VERSION=$(echo "$VERSION" | xargs)
           VERSION="${VERSION#v}"
           for i in $(seq 1 "$MAX_ATTEMPTS"); do
-            if curl -fsL -o /dev/null "https://pypi.org/pypi/ladybug-geometry/${VERSION}/json"; then
+            sleep "$SLEEP_TIME"
+            if python -m pip install --dry-run --ignore-installed --no-cache-dir "ladybug-geometry==${VERSION}" > /dev/null 2>&1; then
               echo "ladybug-geometry ${VERSION} is available on PyPI."
               exit 0
             fi
             echo "Attempt ${i}/${MAX_ATTEMPTS}: ladybug-geometry ${VERSION} is not yet available on PyPI."
-            if [ "$i" -lt "$MAX_ATTEMPTS" ]; then
-              sleep "$SLEEP_TIME"
-            fi
           done
           echo "::error::ladybug-geometry ${VERSION} is still not available on PyPI after ${MAX_ATTEMPTS} attempts."
           exit 1
