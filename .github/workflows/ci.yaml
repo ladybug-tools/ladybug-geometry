@@ -36,7 +36,7 @@ jobs:
       - name: set up Python
         uses: actions/setup-python@v2
         with:
-          python-version: '3.12'
+          python-version: '3.13'
       - name: set up node  # we need node for for semantic release
         uses: actions/setup-node@v4
         with:
@@ -72,6 +72,8 @@ jobs:
             sleep "$SLEEP_TIME"
             if python -m pip install --dry-run --ignore-installed --no-cache-dir "ladybug-geometry==${VERSION}" > /dev/null 2>&1; then
               echo "ladybug-geometry ${VERSION} is available on PyPI."
+              sleep "$SLEEP_TIME"
+              sleep "$SLEEP_TIME"
               exit 0
             fi
             echo "Attempt ${i}/${MAX_ATTEMPTS}: ladybug-geometry ${VERSION} is not yet available on PyPI."
@@ -109,7 +111,7 @@ jobs:
       - name: set up Python
         uses: actions/setup-python@v2
         with:
-          python-version: '3.12'
+          python-version: '3.13'
       - name: install dependencies
         run: |
           pip install -U .
