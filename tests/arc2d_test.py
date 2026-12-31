@@ -352,3 +352,23 @@ def test_arc2_split_line_infinite():
 
     int2 = arc.split_line_infinite(Ray2D(Point2D(0, 0.5), Vector2D(1, 0)))
     assert len(int2) == 3
+
+
+def test_arc2_intersect_tangent():
+    """Test the Arc2D intersection methods with a tangent line."""
+    circle = Arc2D(Point2D(0, 0), 1)
+    arc = Arc2D(Point2D(0, 0), 1, 0, math.pi)
+    tangent = LineSegment2D(Point2D(-2, 1), Vector2D(4, 0))
+
+    int1 = circle.intersect_line_ray(tangent)
+    assert len(int1) == 1
+    assert int1[0] == Point2D(0, 1)
+    int2 = circle.intersect_line_infinite(tangent)
+    assert len(int2) == 1
+    assert int2[0] == Point2D(0, 1)
+    seg_away = LineSegment2D(Point2D(5, 1), Vector2D(1, 0))
+    assert circle.intersect_line_ray(seg_away) is None
+    assert len(circle.intersect_line_infinite(seg_away)) == 1
+
+    assert len(circle.split_line_infinite(tangent)) == 1
+    assert len(arc.split_line_infinite(tangent)) == 2

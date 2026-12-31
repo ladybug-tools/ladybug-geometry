@@ -386,3 +386,15 @@ def test_arc3_split_with_plane():
     plane_2 = Plane(Vector3D(0, 1, 0), Point3D(0, 0.5, 0))
     int2 = arc.split_with_plane(plane_2)
     assert len(int2) == 3
+
+
+def test_arc3_intersect_tangent_plane():
+    """Test the Arc3D plane intersection methods with a tangent plane."""
+    circle = Arc3D(Plane(), 1)
+    plane = Plane(Vector3D(1, 0, 0), Point3D(1, 0, 0))
+
+    int1 = circle.intersect_plane(plane)
+    assert len(int1) == 1
+    assert int1[0].x == pytest.approx(1, abs=1e-9)
+    assert int1[0].y == pytest.approx(0, abs=1e-9)
+    assert len(circle.split_with_plane(plane)) == 1
