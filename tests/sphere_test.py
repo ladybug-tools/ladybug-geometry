@@ -5,6 +5,7 @@ from ladybug_geometry.geometry3d.pointvector import Point3D, Vector3D
 from ladybug_geometry.geometry3d.sphere import Sphere
 from ladybug_geometry.geometry3d.plane import Plane
 from ladybug_geometry.geometry3d.line import LineSegment3D
+from ladybug_geometry.geometry3d.ray import Ray3D
 from ladybug_geometry.geometry3d.arc import Arc3D
 
 import math
@@ -144,6 +145,26 @@ def test_sphere_intersection_with_line_ray():
     seg = LineSegment3D(lpt, vec)
     int2 = sp.intersect_line_ray(seg)
     assert isinstance(int2, Point3D)
+
+
+def test_sphere_intersection_with_line_ray_outside():
+    """Test that a segment or ray that stops short of the Sphere does not intersect."""
+    sp = Sphere(Point3D(0, 0, 0), 1)
+    vec = Vector3D(1, 0, 0)
+    assert sp.intersect_line_ray(LineSegment3D(Point3D(5, 0, 0), vec)) is None
+    assert sp.intersect_line_ray(LineSegment3D(Point3D(-5, 0, 0), vec)) is None
+    assert sp.intersect_line_ray(LineSegment3D(Point3D(5, 1, 0), vec)) is None
+    assert sp.intersect_line_ray(Ray3D(Point3D(5, 0, 0), vec)) is None
+
+    int1 = sp.intersect_line_ray(LineSegment3D(Point3D(0, 0, 0), vec * 2))
+    assert isinstance(int1, LineSegment3D)
+    assert int1.length == pytest.approx(1, rel=1e-3)
+    int2 = sp.intersect_line_ray(LineSegment3D(Point3D(2, 0, 0), -vec))
+    assert int2 == Point3D(1, 0, 0)
+    int2 = sp.intersect_line_ray(LineSegment3D(Point3D(1, 0, 0), vec))
+    assert int2 == Point3D(1, 0, 0)
+    int3 = sp.intersect_line_ray(LineSegment3D(Point3D(-0.5, 0, 0), vec))
+    assert isinstance(int3, LineSegment3D)
 
 
 def test_sphere_intersection_with_plane():
